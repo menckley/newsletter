@@ -1,4 +1,4 @@
-"""generer_recap : parsing des réponses Mistral (appel réseau simulé)."""
+"""Rédaction par Claude : parsing des réponses et appel de Claude Code (simulés)."""
 import json
 import os
 import sys
@@ -25,7 +25,7 @@ def sujet(**kw):
 
 
 def repondre(monkeypatch, brut):
-    monkeypatch.setattr(r, "appeler_mistral", lambda prompt: brut)
+    monkeypatch.setattr(r, "appeler_ia", lambda prompt: brut)
 
 
 def test_json_simple(monkeypatch):
@@ -90,23 +90,77 @@ def test_prompt_contient_articles_et_marque_monetaire():
     assert "jeudi 15 janvier 2026" in prompt
 
 
-class _Reponse:
-    def __init__(self, code, texte="x"):
-        self.status_code, self.text, self.ok = code, texte, code < 400
+class _Processus:
+    def __init__(self, code=0, resultat="ok", erreur=False, stderr=""):
+        self.returncode, self.stderr = code, stderr
+        self.stdout = json.dumps({"type": "result", "is_error": erreur, "result": resultat})
 
 
-def test_http_402_echoue_immediatement_sans_reessai(monkeypatch):
-    appels = []
-    monkeypatch.setattr(r.requests, "post", lambda *a, **k: appels.append(1) or _Reponse(402, "billing"))
+def lancer(monkeypatch, *reponses):
+    """Remplace subprocess.run : renvoie les réponses données et mémorise les appels."""
+    appels, file = [], list(reponses)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "jeton-test")
+    monkeypatch.setenv("SMTP_PASSWORD", "secret-smtp")
+
+    def run(cmd, **kw):
+        appels.append((cmd, kw))
+        return file.pop(0) if len(file) > 1 else file[0]
+
+    monkeypatch.setattr(r.subprocess, "run", run)
+    return appels
+
+
+def test_reponse_de_claude_renvoyee(monkeypatch):
+    lancer(monkeypatch, _Processus(resultat='{"sujets": []}'))
+    assert r.appeler_ia("prompt") == '{"sujets": []}'
+
+
+def test_claude_sans_outils_et_sans_secrets_smtp(monkeypatch):
+    appels = lancer(monkeypatch, _Processus())
+    r.appeler_ia("le prompt")
+    cmd, kw = appels[0]
+    assert cmd[cmd.index("--tools") + 1] == "", "aucun outil : Claude ne peut que répondre"
+    assert kw["input"] == "le prompt"
+    assert "SMTP_PASSWORD" not in kw["env"] and kw["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "jeton-test"
+
+
+def test_jeton_absent(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    with pytest.raises(PermissionError, match="CLAUDE_CODE_OAUTH_TOKEN"):
+        r.appeler_ia("prompt")
+
+
+@pytest.mark.parametrize("message", ["Invalid API key · Please run /login",
+                                     "Claude AI usage limit reached|1764000000"])
+def test_erreur_definitive_sans_reessai(monkeypatch, message):
+    appels = lancer(monkeypatch, _Processus(code=1, resultat=message, erreur=True))
     monkeypatch.setattr(r.time, "sleep", lambda s: pytest.fail("ne doit pas attendre"))
-    with pytest.raises(PermissionError, match="402"):
-        r.appeler_mistral("prompt")
+    with pytest.raises(PermissionError, match="refusé"):
+        r.appeler_ia("prompt")
     assert len(appels) == 1
 
 
-def test_http_503_est_reessaye(monkeypatch):
-    monkeypatch.setattr(r.requests, "post", lambda *a, **k: _Reponse(503))
+def test_surcharge_reessayee_puis_reponse(monkeypatch):
+    appels = lancer(monkeypatch, _Processus(code=1, resultat="API Error: 529 Overloaded", erreur=True),
+                    _Processus(resultat="enfin"))
+    monkeypatch.setattr(r.time, "sleep", lambda s: None)
+    assert r.appeler_ia("prompt") == "enfin" and len(appels) == 2
+
+
+def test_surcharge_persistante_abandon(monkeypatch):
+    lancer(monkeypatch, _Processus(code=1, resultat="API Error: 529 Overloaded", erreur=True))
     monkeypatch.setattr(r.time, "sleep", lambda s: None)
     monkeypatch.setattr(r, "ATTENTE_MAX_MINUTES", 0)
     with pytest.raises(RuntimeError, match="n'a pas répondu"):
-        r.appeler_mistral("prompt")
+        r.appeler_ia("prompt")
+
+
+def test_claude_code_absent(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "jeton-test")
+
+    def absent(*a, **k):
+        raise FileNotFoundError("claude")
+
+    monkeypatch.setattr(r.subprocess, "run", absent)
+    with pytest.raises(PermissionError, match="pas installé"):
+        r.appeler_ia("prompt")

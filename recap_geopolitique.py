@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-Récap géopolitique quotidien : flux RSS + Mistral + e-mail — VERSION GITHUB ACTIONS.
+Récap géopolitique quotidien : flux RSS + Claude + e-mail — VERSION GITHUB ACTIONS.
 
 Chaque exécution :
   1. récupère les articles publiés la veille dans les flux RSS de FLUX_RSS ;
   2. filtre et classe les articles selon la ligne éditoriale (mots-clés prioritaires,
      exclusion du sport, de la culture, etc.) ;
-  3. demande à Mistral d'en tirer les 3 sujets majeurs et de faire le point sur chacun ;
+  3. demande à Claude (via Claude Code et l'abonnement) d'en tirer les 3 sujets majeurs et
+     de faire le point sur chacun ;
   4. met le résultat en page et l'envoie par e-mail (ou un e-mail d'alerte en cas d'échec).
 
 Paramètres lus dans les variables d'environnement (Secrets GitHub) :
-  MISTRAL_API_KEY, SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD,
+  CLAUDE_CODE_OAUTH_TOKEN (jeton de l'abonnement Claude, obtenu par `claude setup-token`),
+  CLAUDE_MODELE (optionnel, « sonnet » par défaut), SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD,
   EMAIL_TO (adresses séparées par des virgules), MODE (optionnel, "envoi" par défaut).
 """
 from __future__ import annotations
@@ -20,7 +22,9 @@ import os
 import json
 import re
 import smtplib
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import unicodedata
@@ -38,10 +42,9 @@ import requests
 # =============================================================================
 MODE = os.getenv("MODE", "envoi").strip().lower()   # "sources", "apercu" ou "envoi"
 
-# --- Mistral ---
-MISTRAL_API_KEY = os.getenv("MISTRAL_API_KEY", "")
-MISTRAL_MODELE = "ministral-8b-2512"
-ATTENTE_MAX_MINUTES = 15   # durée maximale des nouvelles tentatives si Mistral refuse (429, 5xx)
+# --- Claude (abonnement, via Claude Code) ---
+CLAUDE_MODELE = os.getenv("CLAUDE_MODELE", "sonnet")
+ATTENTE_MAX_MINUTES = 15   # durée maximale des nouvelles tentatives si Claude est surchargé
 NB_SUJETS = 3
 # Classement : "mots-cles" (défaut, comportement historique) ou "clusters" (regroupement par événement).
 CLASSEMENT = os.getenv("CLASSEMENT", "mots-cles").strip().lower()
@@ -66,7 +69,7 @@ FLUX_RSS = {
     "Réserve fédérale":   "https://www.federalreserve.gov/feeds/press_monetary.xml",
 }
 MAX_ARTICLES_PAR_FLUX = 40
-MAX_ARTICLES_IA = 70      # nombre d'articles (les mieux classés) transmis à Mistral
+MAX_ARTICLES_IA = 70      # nombre d'articles (les mieux classés) transmis à l'IA
 MIN_ARTICLES = 8          # en dessous, on considère que la collecte a échoué
 FUSEAU = ZoneInfo("Europe/Paris")
 
@@ -272,7 +275,7 @@ def classer_par_clusters(retenus: list[dict]) -> list[dict]:
 
 
 # =============================================================================
-# RÉDACTION PAR MISTRAL
+# RÉDACTION PAR CLAUDE
 # =============================================================================
 SYSTEM = ("Tu es un analyste en géopolitique et en macro-économie qui rédige chaque matin une "
           "revue d'actualité en français pour un lecteur averti, intéressé par tout ce qui fait "
@@ -314,34 +317,53 @@ Réponds uniquement avec un objet JSON valide, au format :
 {{"sujets": [{{"titre": "...", "zone": "...", "theme": "...", "point": "...", "articles": [1, 2]}}]}}"""
 
 
-def appeler_mistral(prompt: str) -> str:
-    """Appelle Mistral ; en cas de limite (429) ou d'incident (5xx), patiente et recommence."""
+# Erreurs définitives : jeton refusé, quota de l'abonnement épuisé… inutile d'insister.
+ERREURS_DEFINITIVES = ("invalid api key", "unauthorized", "authentication", "oauth", "401",
+                       "usage limit", "limit reached", "credit balance")
+
+
+def appeler_ia(prompt: str) -> str:
+    """Fait rédiger Claude via Claude Code, avec le jeton de l'abonnement.
+
+    Claude n'a accès à **aucun outil** (`--tools ""`) : il ne fait que lire le texte fourni et
+    répondre. Les articles venant d'Internet, aucune action ne doit être possible. Il tourne dans
+    un dossier vide, avec un environnement réduit (sans les secrets SMTP). En cas de surcharge,
+    patiente et recommence.
+    """
+    if not os.getenv("CLAUDE_CODE_OAUTH_TOKEN"):
+        raise PermissionError("CLAUDE_CODE_OAUTH_TOKEN manquant (Secrets GitHub)")
+    env = {k: v for k in ("PATH", "HOME", "LANG", "CLAUDE_CODE_OAUTH_TOKEN") if (v := os.environ.get(k))}
+    commande = ["claude", "-p", "--output-format", "json", "--model", CLAUDE_MODELE,
+                "--tools", "", "--system-prompt", SYSTEM]
     debut, pause = time.monotonic(), 65
     while True:
         try:
-            r = requests.post(
-                "https://api.mistral.ai/v1/chat/completions", timeout=120,
-                headers={"Authorization": f"Bearer {MISTRAL_API_KEY}"},
-                json={"model": MISTRAL_MODELE, "temperature": 0.3,
-                      "response_format": {"type": "json_object"},
-                      "messages": [{"role": "system", "content": SYSTEM},
-                                   {"role": "user", "content": prompt}]})
-            if r.ok:
-                return r.json()["choices"][0]["message"]["content"]
-            if r.status_code in (400, 401, 402, 403, 404, 422):  # erreur définitive (402 = facturation) : inutile d'insister
-                raise PermissionError(f"Mistral a refusé la requête (HTTP {r.status_code}) : {r.text[:200]}")
-            erreur = f"HTTP {r.status_code} : {r.text[:150]}"
-        except requests.RequestException as e:  # coupure réseau, délai dépassé…
-            erreur = str(e)[:150]
+            p = subprocess.run(commande, input=prompt, capture_output=True, text=True, timeout=600,
+                               cwd=tempfile.mkdtemp(), env=env)
+        except FileNotFoundError:
+            raise PermissionError("Claude Code n'est pas installé (commande « claude » introuvable)") from None
+        except subprocess.TimeoutExpired:
+            erreur = "pas de réponse en 10 min"
+        else:
+            sortie = p.stdout.strip()
+            try:
+                donnees = json.loads(sortie.splitlines()[-1]) if sortie else {}
+            except json.JSONDecodeError:
+                donnees = {}
+            if p.returncode == 0 and not donnees.get("is_error") and donnees.get("result"):
+                return donnees["result"]
+            erreur = str(donnees.get("result") or p.stderr or sortie or f"code {p.returncode}")[:300]
+            if any(m in erreur.lower() for m in ERREURS_DEFINITIVES):
+                raise PermissionError(f"Claude a refusé la requête : {erreur}")
         if time.monotonic() - debut + pause > ATTENTE_MAX_MINUTES * 60:
-            raise RuntimeError(f"Mistral n'a pas répondu après {ATTENTE_MAX_MINUTES} min : {erreur}")
-        print(f"Mistral : {erreur} → nouvel essai dans {pause} s…")
+            raise RuntimeError(f"Claude n'a pas répondu après {ATTENTE_MAX_MINUTES} min : {erreur}")
+        print(f"Claude : {erreur} → nouvel essai dans {pause} s…")
         time.sleep(pause)
         pause = min(pause * 2, 240)
 
 
 def generer_recap(articles: list[dict], veille: date) -> list[dict]:
-    texte = re.sub(r"```(?:json)?", "", appeler_mistral(build_prompt(articles, veille)))
+    texte = re.sub(r"```(?:json)?", "", appeler_ia(build_prompt(articles, veille)))
     donnees = json.loads(texte[texte.find("{"):texte.rfind("}") + 1])
     par_id = {a["id"]: a for a in articles}
     sujets = []
@@ -352,12 +374,12 @@ def generer_recap(articles: list[dict], veille: date) -> list[dict]:
         s["sources"] = [{"nom": par_id[i]["source"], "url": par_id[i]["lien"]} for i in ids]
         sujets.append(s)
     if not sujets:
-        raise ValueError("aucun sujet exploitable dans la réponse de Mistral")
+        raise ValueError("aucun sujet exploitable dans la réponse de l'IA")
     return sujets[:NB_SUJETS]
 
 
 def verifier_sujets(sujets: list[dict], articles: list[dict]) -> list[dict]:
-    """Passe de contrôle : demande à Mistral si chaque point est étayé par les articles cités.
+    """Passe de contrôle : demande à l'IA si chaque point est étayé par les articles cités.
     Marque « non_etaye » les sujets douteux ; toute erreur de la vérification est ignorée."""
     par_id = {a["id"]: a for a in articles}
     blocs = []
@@ -370,7 +392,7 @@ def verifier_sujets(sujets: list[dict], articles: list[dict]) -> list[dict]:
               "nouveaux, chiffres ou citations absents des articles).\n\n" + "\n\n".join(blocs) +
               '\n\nRéponds uniquement en JSON : {"verdicts": [{"sujet": 0, "etaye": true}]}')
     try:
-        texte = appeler_mistral(prompt)
+        texte = appeler_ia(prompt)
         verdicts = json.loads(texte[texte.find("{"):texte.rfind("}") + 1]).get("verdicts", [])
         for v in verdicts:
             n = v.get("sujet")
@@ -416,7 +438,7 @@ def build_recap(sujets: list[dict], veille: date, medias: list[str]) -> tuple[st
         lignes.append(f"{i}. [{s.get('theme', '')}] {s.get('titre', '')} ({s.get('zone', '')})\n"
                       f"{s.get('point', '')}{avertissement}\n{sources_txt}")
 
-    pied = (f"Rédigé automatiquement par une IA (Mistral {MISTRAL_MODELE}) à partir des flux RSS de : "
+    pied = (f"Rédigé automatiquement par une IA (Claude, modèle {CLAUDE_MODELE}) à partir des flux RSS de : "
             f"{', '.join(medias)}.")
     html_body = f"""<html><body style="font-family:Arial,Helvetica,sans-serif;color:#111;margin:0;padding:16px;max-width:680px;">
 <h2 style="margin:0 0 4px 0;font-size:21px;">Récap géopolitique</h2>
@@ -436,9 +458,9 @@ def build_erreur(veille: date, erreur: str, details: str) -> tuple[str, str, str
 <p>Le récap géopolitique du {date_fr(veille)} n'a pas pu être généré.</p>
 <p><b>Erreur :</b> {html.escape(erreur)}</p>
 <pre style="font-size:11px;background:#f3f4f6;padding:10px;white-space:pre-wrap;">{html.escape(details)}</pre>
-<p style="font-size:12px;color:#888;">Causes possibles : flux RSS indisponibles ou modifiés, clé Mistral
-invalide, abonnement/budget API Mistral absent (HTTP 402), limite de l'offre gratuite atteinte,
-indisponibilité prolongée de Mistral.</p>
+<p style="font-size:12px;color:#888;">Causes possibles : flux RSS indisponibles ou modifiés, jeton Claude
+(CLAUDE_CODE_OAUTH_TOKEN) absent, expiré ou révoqué, quota de l'abonnement Claude épuisé,
+indisponibilité prolongée de Claude.</p>
 </body></html>"""
     texte = f"Le récap géopolitique du {date_fr(veille)} n'a pas pu être généré.\n\nErreur : {erreur}\n\n{details}"
     return subject, html_body, texte

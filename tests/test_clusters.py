@@ -57,7 +57,7 @@ def test_verification_marque_sujet_non_etaye(monkeypatch):
     arts = [{"id": 1, "source": "A", "titre": "T", "resume": "R", "lien": "https://x.test/1"}]
     sujets = [{"point": "p1", "articles": [1]}, {"point": "p2", "articles": [1]}]
     reponse = {"verdicts": [{"sujet": 0, "etaye": True}, {"sujet": 1, "etaye": False}]}
-    monkeypatch.setattr(r, "appeler_mistral", lambda p: json.dumps(reponse))
+    monkeypatch.setattr(r, "appeler_ia", lambda p: json.dumps(reponse))
     res = r.verifier_sujets(sujets, arts)
     assert not res[0].get("non_etaye")
     assert res[1]["non_etaye"] is True
@@ -66,6 +66,6 @@ def test_verification_marque_sujet_non_etaye(monkeypatch):
 def test_verification_tolere_les_erreurs(monkeypatch):
     def boom(p):
         raise RuntimeError("panne")
-    monkeypatch.setattr(r, "appeler_mistral", boom)
+    monkeypatch.setattr(r, "appeler_ia", boom)
     sujets = [{"point": "p", "articles": []}]
     assert r.verifier_sujets(sujets, []) == [{"point": "p", "articles": []}]

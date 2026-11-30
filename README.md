@@ -1,7 +1,7 @@
 # Récap géopolitique
 
 Script Python qui envoie chaque matin par e-mail un récap des 3 sujets géopolitiques et
-macro-économiques majeurs de la veille, rédigé en français par Mistral à partir de flux RSS.
+macro-économiques majeurs de la veille, rédigé en français par Claude à partir de flux RSS.
 Il tourne sur GitHub Actions (`.github/workflows/newsletter.yml`).
 
 ## Fonctionnement
@@ -11,10 +11,10 @@ Il tourne sur GitHub Actions (`.github/workflows/newsletter.yml`).
 2. **Filtrage** : les sujets hors ligne éditoriale (sport, culture…) sont écartés, les autres
    sont classés par mots-clés (politique monétaire en tête). Les 70 meilleurs sont retenus
    (`MAX_ARTICLES_IA`).
-3. **Rédaction** : un appel à l'API Mistral (modèle `MISTRAL_MODELE`) choisit les
+3. **Rédaction** : Claude (via Claude Code et l'abonnement, modèle `CLAUDE_MODELE`) choisit les
    `NB_SUJETS` sujets et rédige un point sur chacun, avec les liens des articles sources.
 4. **Envoi** : mise en page HTML + texte, envoyée par SMTP. En cas d'échec (moins de
-   `MIN_ARTICLES` articles, erreur Mistral…), un e-mail d'alerte est envoyé à la place.
+   `MIN_ARTICLES` articles, erreur de Claude…), un e-mail d'alerte est envoyé à la place.
 
 ## Planning
 
@@ -28,7 +28,7 @@ GitHub peut retarder légèrement les exécutions planifiées.
 
 | Secret | Rôle |
 |---|---|
-| `MISTRAL_API_KEY` | Clé de l'API Mistral |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Jeton de l'abonnement Claude, obtenu avec `claude setup-token` (valable 1 an) |
 | `SMTP_HOST` | Serveur SMTP (défaut du script : `smtp.gmail.com`) |
 | `SMTP_PORT` | Port SMTP (défaut : `465` en SSL ; tout autre port utilise STARTTLS) |
 | `SMTP_USER` | Identifiant SMTP, aussi expéditeur par défaut |
@@ -43,8 +43,8 @@ transmis par le workflow actuel.
 | Mode | Effet |
 |---|---|
 | `envoi` (défaut) | Génère le récap et l'envoie par e-mail |
-| `apercu` | Génère le récap, l'écrit dans `apercu_recap.html` et l'affiche ; n'envoie rien (appelle Mistral) |
-| `sources` | Affiche seulement les 20 premiers articles retenus ; n'appelle ni Mistral ni SMTP |
+| `apercu` | Génère le récap, l'écrit dans `apercu_recap.html` et l'affiche ; n'envoie rien (appelle Claude) |
+| `sources` | Affiche seulement les 20 premiers articles retenus ; n'appelle ni Claude ni SMTP |
 
 Le workflow n'injecte pas `MODE` : en production, c'est toujours `envoi`.
 
@@ -56,16 +56,23 @@ ruff check .
 pytest
 
 MODE=sources python recap_geopolitique.py                          # collecte + filtrage seuls
-MISTRAL_API_KEY=... MODE=apercu python recap_geopolitique.py       # rédaction, sans envoi
+CLAUDE_CODE_OAUTH_TOKEN=... MODE=apercu python recap_geopolitique.py   # rédaction, sans envoi (Claude Code requis)
 ```
 
-## Coût Mistral
+## Coût et sécurité
 
-Un seul appel par jour au modèle `ministral-8b-2512`, avec un prompt d'environ 70 articles
-(titres et résumés de 300 caractères maximum) et une réponse d'environ 400 mots. Le volume est
-très faible ; consulter la grille tarifaire Mistral en vigueur ou la limite de l'offre
-gratuite pour le coût exact. En cas de limite (429) ou d'incident (5xx), le script réessaie
-pendant 15 minutes au plus (`ATTENTE_MAX_MINUTES`).
+Le récap est rédigé par Claude via **Claude Code** et le jeton de l'abonnement Claude : pas
+d'API payante. Deux appels par jour (rédaction, puis vérification) consomment une petite part
+du quota de l'abonnement ; s'il est épuisé, le récap du jour échoue et un e-mail d'alerte est
+envoyé. En cas de surcharge, le script réessaie pendant 15 minutes au plus
+(`ATTENTE_MAX_MINUTES`).
+
+Les articles venant d'Internet, Claude tourne **sans aucun outil** (`--tools ""`), dans un
+dossier vide et sans les secrets SMTP dans son environnement : il ne peut que lire le texte et
+répondre.
+
+Usage personnel : l'abonnement Claude couvre l'automatisation de ses propres outils. Pour
+diffuser le récap à d'autres personnes, passer par l'API Claude.
 
 ## Ajouter un flux RSS
 
