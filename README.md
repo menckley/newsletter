@@ -18,7 +18,7 @@ Il tourne sur GitHub Actions (`.github/workflows/newsletter.yml`).
 
 ## Planning
 
-Le workflow se lance tous les jours à **5h00, heure de Paris** (`cron: "0 5 * * *"` avec
+Le workflow se lance tous les jours à **2h00, heure de Paris** (`cron: "0 2 * * *"` avec
 `timezone: "Europe/Paris"`), ou à la main via « Run workflow » (`workflow_dispatch`).
 GitHub peut retarder légèrement les exécutions planifiées.
 
