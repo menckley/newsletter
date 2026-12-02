@@ -18,9 +18,14 @@ Il tourne sur GitHub Actions (`.github/workflows/newsletter.yml`).
 
 ## Planning
 
-Le workflow se lance tous les jours à **2h00, heure de Paris** (`cron: "0 2 * * *"` avec
-`timezone: "Europe/Paris"`), ou à la main via « Run workflow » (`workflow_dispatch`).
-GitHub peut retarder légèrement les exécutions planifiées.
+Le planificateur de GitHub retarde souvent les tâches de plusieurs heures. Le workflow est
+donc lancé chaque jour à **2h00, heure de Paris**, par le service externe **cron-job.org**, qui
+appelle l'API GitHub (`workflow_dispatch`) avec un jeton limité à la permission « Actions ».
+
+L'horaire GitHub (`cron: "0 4 * * *"`, heure de Paris) ne sert plus que de **secours** : un
+garde-fou (`.github/deja_fait.py`) arrête tout passage si le récap du jour a déjà réussi, ce
+qui évite les e-mails en double. Pour relancer quand même à la main : « Run workflow » en
+cochant **forcer**.
 
 ## Secrets GitHub requis
 
