@@ -9,7 +9,7 @@ Il tourne sur GitHub Actions (`.github/workflows/newsletter.yml`).
 1. **Collecte** : lecture des flux RSS de `FLUX_RSS` et conservation des articles publiés la
    veille (fuseau Europe/Paris), dédoublonnés.
 2. **Filtrage** : les sujets hors ligne éditoriale (sport, culture…) sont écartés, les autres
-   sont classés par mots-clés (politique monétaire en tête). Les 70 meilleurs sont retenus
+   sont classés par mots-clés (politique monétaire en tête, voir `CLASSEMENT`). Les 70 meilleurs sont retenus
    (`MAX_ARTICLES_IA`).
 3. **Rédaction** : Claude (via Claude Code et l'abonnement, modèle `CLAUDE_MODELE`) choisit les
    `NB_SUJETS` sujets et rédige un point sur chacun, avec les liens des articles sources.
@@ -53,6 +53,19 @@ transmis par le workflow actuel.
 
 Le workflow n'injecte pas `MODE` : en production, c'est toujours `envoi`.
 
+## Options (variables d'environnement)
+
+| Variable | Valeurs | Effet |
+|---|---|---|
+| `VERIFICATION` | `1`, `true` ou `oui` (désactivée par défaut) | Après la rédaction, un second appel à Claude contrôle que chaque point est étayé par les articles cités. Un point douteux reste dans l'e-mail, avec un avertissement. Si le contrôle échoue, le récap part sans avertissement. |
+| `CLASSEMENT` | `mots-cles` (défaut) ou `clusters` | `clusters` réordonne les articles retenus en les regroupant par événement (titres proches) ; les événements repris par plusieurs médias remontent. |
+
+Le workflow ne transmet **aucune** de ces deux variables : en production, la vérification ne
+tourne pas et le classement est celui par mots-clés. Pour changer cela, il faut ajouter la
+variable au bloc `env` de l'étape « Générer et envoyer le récap » (par exemple
+`VERIFICATION: "1"`). La vérification consomme un appel de plus sur le quota de l'abonnement et
+allonge le run, limité par `timeout-minutes: 25`.
+
 ## Tester en local
 
 ```bash
@@ -67,8 +80,9 @@ CLAUDE_CODE_OAUTH_TOKEN=... MODE=apercu python recap_geopolitique.py   # rédact
 ## Coût et sécurité
 
 Le récap est rédigé par Claude via **Claude Code** et le jeton de l'abonnement Claude : pas
-d'API payante. Deux appels par jour (rédaction, puis vérification) consomment une petite part
-du quota de l'abonnement ; s'il est épuisé, le récap du jour échoue et un e-mail d'alerte est
+d'API payante. En production, un appel par jour (la rédaction) consomme une petite part du quota
+de l'abonnement ; un second appel (la vérification) n'a lieu que si `VERIFICATION=1`. Si le quota
+est épuisé au moment de la rédaction, le récap du jour échoue et un e-mail d'alerte est
 envoyé. En cas de surcharge, le script réessaie pendant 15 minutes au plus
 (`ATTENTE_MAX_MINUTES`).
 
